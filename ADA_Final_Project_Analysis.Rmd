@@ -1,15 +1,4 @@
 ---
-title: "Untitled"
-author: "Shri"
-date: "`r Sys.Date()`"
-output: html_document
----
-
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(echo = TRUE)
-```
-
----
 title: "Cancer Survivorship and Cervical Cancer Screening: A Cross-Sectional Analysis"
 subtitle: "ADA Final Project - BRFSS 2024"
 author: "Sridharan Gopalsamy Ramaswamy"
