@@ -1,0 +1,662 @@
+---
+title: "Untitled"
+author: "Shri"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+---
+title: "Cancer Survivorship and Cervical Cancer Screening: A Cross-Sectional Analysis"
+subtitle: "ADA Final Project - BRFSS 2024"
+author: "Sridharan Gopalsamy Ramaswamy"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+```
+
+# Research Question
+
+Do women aged 21-65 with a history of non-skin cancer differ in their prevalence of being up to date on cervical screening compared with women without a cancer history?
+
+# 1. Load Packages
+
+```{r packages}
+# Load required packages
+pacman::p_load(
+  tidyverse,    # data manipulation and visualization
+  haven,        # reading data files
+  survey,       # complex survey analysis
+  sandwich,     # robust standard errors
+  lmtest,       # model testing
+  tableone,     # descriptive statistics
+  gtsummary,    # summary tables
+  broom,        # tidy model output
+  car,          # VIF calculation
+  naniar,       # missing data visualization
+  data.table    # efficient data reading
+)
+
+# Set options
+options(scipen = 999)  # avoid scientific notation
+options(survey.lonely.psu = "adjust")  # handle lonely PSUs
+```
+
+# 2. Data Extraction
+
+This section extracts the required variables from the full BRFSS 2024 dataset.
+
+```{r data-extraction, eval=FALSE}
+# Define variables needed for analysis
+needed_vars <- c(
+  "SEXVAR",      # sex
+  "_AGE80",      # age (top-coded at 80)
+  "_PAPHPV1",    # cervical screening outcome
+  "CHCOCNC1",    # cancer history (excluding skin)
+  "CHCSCNC1",    # skin cancer history
+  "_LLCPWT2",    # final weight
+  "_STSTR",      # stratum
+  "_PSU",        # primary sampling unit
+  "_RACE",       # race/ethnicity
+  "_EDUCAG",     # education level
+  "CHECKUP1",    # recent checkup
+  "PERSDOC3",    # personal doctor
+  "_URBSTAT"     # urban/rural status
+)
+
+# Read BRFSS data 
+brfss_raw <- fread(
+  "C:/Users/drsri/OneDrive/Desktop/BRFSS/2024/LLCP2024XPT/LLCP2024.csv",  
+  select = needed_vars,
+  na.strings = c("", " ", "NA")
+)
+
+cat("Total BRFSS 2024 respondents:", nrow(brfss_raw), "\n")
+
+# Apply initial filters
+brfss_filtered <- brfss_raw %>%
+  filter(
+    SEXVAR == 2,                          # females only
+    `_AGE80` >= 21 & `_AGE80` <= 65       # ages 21-65
+  ) %>%
+  filter(
+    !(CHCSCNC1 == 1 & (CHCOCNC1 == 2 | is.na(CHCOCNC1)))  # exclude skin cancer only
+  ) %>%
+  filter(!is.na(`_PAPHPV1`), `_PAPHPV1` %in% c(1, 2))    # valid screening outcome
+
+# Save intermediate dataset
+fwrite(brfss_filtered, "cervical_screening_analytic.csv")
+cat("Analytic dataset saved with", nrow(brfss_filtered), "observations\n")
+```
+
+# 3. Load Extracted Data
+
+```{r load-data}
+# Load the extracted dataset
+setwd("C:/Users/drsri/OneDrive/Desktop/BRFSS/2024")
+brfss_data <- read.csv("cervical_screening_with_race.csv", check.names = FALSE)
+
+cat("Dataset loaded:", nrow(brfss_data), "observations,", 
+    ncol(brfss_data), "variables\n")
+```
+
+# 4. Data Management
+
+## 4.1 Recode Variables
+
+```{r recode}
+brfss_clean <- brfss_data %>%
+  mutate(
+    # OUTCOME: cervical screening (binary)
+    screened = case_when(
+      `_PAPHPV1` == 1 ~ 1,  # up to date
+      `_PAPHPV1` == 2 ~ 0,  # not up to date
+      TRUE ~ NA_real_
+    ),
+    
+    screening_status = factor(
+      case_when(
+        `_PAPHPV1` == 1 ~ "Up to date",
+        `_PAPHPV1` == 2 ~ "Not up to date",
+        TRUE ~ NA_character_
+      ),
+      levels = c("Not up to date", "Up to date")
+    ),
+    
+    # EXPOSURE: cancer survivorship (non-skin cancer)
+    survivor = case_when(
+      CHCOCNC1 == 1 & (CHCSCNC1 == 2 | is.na(CHCSCNC1)) ~ 1,
+      CHCOCNC1 == 2 ~ 0,
+      TRUE ~ NA_real_
+    ),
+    
+    survivor_status = factor(
+      case_when(
+        survivor == 1 ~ "Cancer survivor",
+        survivor == 0 ~ "No cancer history",
+        TRUE ~ NA_character_
+      ),
+      levels = c("No cancer history", "Cancer survivor")
+    ),
+    
+    # AGE: continuous and categorical
+    age = `_AGE80`,
+    age_band = factor(
+      case_when(
+        age >= 21 & age <= 39 ~ "21-39",
+        age >= 40 & age <= 65 ~ "40-65",
+        TRUE ~ NA_character_
+      ),
+      levels = c("21-39", "40-65")
+    ),
+    
+    # RACE/ETHNICITY: collapsed to 4 categories
+    race3 = factor(
+      case_when(
+        `_RACE` == 1 ~ "Non-Hispanic White",
+        `_RACE` == 2 ~ "Non-Hispanic Black",
+        `_RACE` == 8 ~ "Hispanic",
+        `_RACE` %in% c(3,4,5,6,7) ~ "Other",
+        `_RACE` == 9 ~ NA_character_,
+        TRUE ~ NA_character_
+      ),
+      levels = c("Non-Hispanic White", "Non-Hispanic Black", "Hispanic", "Other")
+    ),
+    
+    # EDUCATION: 3 categories
+    educ3 = factor(
+      case_when(
+        `_EDUCAG` %in% c(1,2) ~ "≤ High School",
+        `_EDUCAG` == 3 ~ "Some College",
+        `_EDUCAG` == 4 ~ "College+",
+        `_EDUCAG` == 9 ~ NA_character_,
+        TRUE ~ NA_character_
+      ),
+      levels = c("≤ High School", "Some College", "College+")
+    ),
+    
+    # HEALTHCARE ACCESS: recent checkup
+    checkup1y = factor(
+      case_when(
+        CHECKUP1 == 1 ~ "≤ 1 year",
+        CHECKUP1 %in% c(2,3,4,8) ~ "> 1 year/None",
+        CHECKUP1 %in% c(7,9) ~ NA_character_,
+        TRUE ~ NA_character_
+      ),
+      levels = c("> 1 year/None", "≤ 1 year")
+    ),
+    
+    # HEALTHCARE ACCESS: personal doctor
+    persdoc = factor(
+      case_when(
+        PERSDOC3 == 1 ~ "One",
+        PERSDOC3 == 2 ~ "More than one",
+        PERSDOC3 == 3 ~ "None",
+        PERSDOC3 %in% c(7,9) ~ NA_character_,
+        TRUE ~ NA_character_
+      ),
+      levels = c("None", "One", "More than one")
+    ),
+    
+    # SURVEY DESIGN VARIABLES
+    weight = `_LLCPWT2`,
+    strata = `_STSTR`,
+    psu = `_PSU`
+  )
+```
+
+## 4.2 Create Analytic Sample
+
+```{r analytic-sample}
+# Apply final inclusion/exclusion criteria
+analytic_sample <- brfss_clean %>%
+  filter(
+    SEXVAR == 2,                              # female
+    age >= 21 & age <= 65,                    # screening-eligible age
+    !is.na(screened),                         # valid outcome
+    !is.na(survivor),                         # valid exposure
+    !(CHCSCNC1 == 1 & CHCOCNC1 == 1)         # exclude skin cancer only
+  )
+
+cat("=== SAMPLE SIZE ===\n")
+cat("Original dataset:", nrow(brfss_data), "\n")
+cat("Final analytic sample:", nrow(analytic_sample), "\n\n")
+
+# Check for missing covariates
+cat("=== MISSING DATA CHECK ===\n")
+analytic_sample %>%
+  summarise(
+    missing_race = sum(is.na(race3)),
+    missing_educ = sum(is.na(educ3)),
+    missing_checkup = sum(is.na(checkup1y)),
+    missing_persdoc = sum(is.na(persdoc))
+  ) %>%
+  print()
+```
+
+## 4.3 Set Reference Levels
+
+```{r ref-levels}
+analytic_sample <- analytic_sample %>%
+  mutate(
+    survivor_status = relevel(survivor_status, ref = "No cancer history"),
+    age_band = relevel(age_band, ref = "21-39"),
+    race3 = relevel(race3, ref = "Non-Hispanic White"),
+    educ3 = relevel(educ3, ref = "College+"),
+    checkup1y = relevel(checkup1y, ref = "> 1 year/None"),
+    persdoc = relevel(persdoc, ref = "None")
+  )
+```
+
+# 5. Create Survey Design Object
+
+```{r survey-design}
+svy_design <- svydesign(
+  ids = ~psu,
+  strata = ~strata,
+  weights = ~weight,
+  data = analytic_sample,
+  nest = TRUE
+)
+
+cat("Survey design created\n")
+cat("Sample size:", nrow(analytic_sample), "\n")
+cat("Number of strata:", length(unique(analytic_sample$strata)), "\n")
+cat("Number of PSUs:", length(unique(analytic_sample$psu)), "\n")
+```
+
+# 6. Descriptive Statistics
+
+## 6.1 Table 1: Baseline Characteristics
+
+```{r table1}
+table1 <- CreateTableOne(
+  vars = c("screening_status", "age_band", "race3", "educ3", 
+           "checkup1y", "persdoc"),
+  strata = "survivor_status",
+  data = analytic_sample,
+  factorVars = c("screening_status", "age_band", "race3", "educ3", 
+                 "checkup1y", "persdoc"),
+  test = TRUE
+)
+
+print(table1, showAllLevels = TRUE, formatOptions = list(big.mark = ","))
+```
+
+## 6.2 Weighted Prevalence Estimates
+
+```{r prevalence}
+# Overall prevalence
+overall_prev <- svymean(~screened, svy_design, na.rm = TRUE)
+cat("Overall screening prevalence:", round(100 * coef(overall_prev), 1), "%\n")
+cat("Standard error:", round(100 * SE(overall_prev), 2), "%\n\n")
+
+# By survivorship status
+prev_by_survivor <- svyby(~screened, ~survivor_status, svy_design, svymean, na.rm = TRUE)
+cat("Prevalence by survivorship status:\n")
+cat("No cancer history:", round(100 * prev_by_survivor[1, "screened"], 1), "%\n")
+cat("Cancer survivor:", round(100 * prev_by_survivor[2, "screened"], 1), "%\n\n")
+
+# By age band
+prev_by_age <- svyby(~screened, ~age_band, svy_design, svymean, na.rm = TRUE)
+cat("Prevalence by age:\n")
+cat("21-39:", round(100 * prev_by_age[1, "screened"], 1), "%\n")
+cat("40-65:", round(100 * prev_by_age[2, "screened"], 1), "%\n\n")
+
+cat("Note: Prevalence >10% justifies using Poisson regression for PRs\n")
+```
+
+# 7. Poisson Regression Models
+
+## 7.1 Prepare Complete Case Data
+
+```{r complete-cases}
+model_data <- analytic_sample %>%
+  filter(
+    !is.na(race3),
+    !is.na(educ3),
+    !is.na(checkup1y),
+    !is.na(persdoc)
+  )
+
+cat("Complete cases for modeling:", nrow(model_data), "\n")
+
+# Update survey design with complete cases
+svy_complete <- svydesign(
+  ids = ~psu,
+  strata = ~strata,
+  weights = ~weight,
+  data = model_data,
+  nest = TRUE
+)
+```
+
+## 7.2 Progressive Model Building
+
+```{r models}
+# Model 1: Unadjusted
+model1 <- svyglm(screened ~ survivor,
+                 design = svy_complete,
+                 family = quasipoisson(link = "log"))
+
+# Model 2: + Demographics
+model2 <- svyglm(screened ~ survivor + age_band + race3,
+                 design = svy_complete,
+                 family = quasipoisson(link = "log"))
+
+# Model 3: + Socioeconomic
+model3 <- svyglm(screened ~ survivor + age_band + race3 + educ3,
+                 design = svy_complete,
+                 family = quasipoisson(link = "log"))
+
+# Model 4: Fully adjusted (+ Healthcare access)
+model4 <- svyglm(screened ~ survivor + age_band + race3 + educ3 + 
+                           checkup1y + persdoc,
+                 design = svy_complete,
+                 family = quasipoisson(link = "log"))
+```
+
+## 7.3 Extract and Compare Results
+
+```{r model-results}
+# Function to extract PR and CI
+extract_pr <- function(model, model_name) {
+  tidy(model, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(term == "survivor") %>%
+    mutate(
+      Model = model_name,
+      PR_CI = sprintf("%.2f (%.2f, %.2f)", estimate, conf.low, conf.high),
+      p_formatted = case_when(
+        p.value < 0.001 ~ "<0.001",
+        p.value < 0.01 ~ "<0.01",
+        p.value < 0.05 ~ "<0.05",
+        TRUE ~ as.character(round(p.value, 3))
+      )
+    ) %>%
+    dplyr::select(Model, PR_CI, p_formatted)
+}
+
+# Combine results
+survivor_comparison <- bind_rows(
+  extract_pr(model1, "Model 1: Unadjusted"),
+  extract_pr(model2, "Model 2: + Demographics"),
+  extract_pr(model3, "Model 3: + Socioeconomic"),
+  extract_pr(model4, "Model 4: + Healthcare Access")
+)
+
+cat("\n=== PROGRESSIVE ADJUSTMENT: CANCER SURVIVOR STATUS ===\n\n")
+print(survivor_comparison, row.names = FALSE)
+```
+
+## 7.4 Full Model Results (Model 4)
+
+```{r full-model}
+pr4_full <- tidy(model4, exponentiate = TRUE, conf.int = TRUE) %>%
+  mutate(
+    Variable = case_when(
+      term == "(Intercept)" ~ "Intercept",
+      term == "survivor" ~ "Cancer Survivor (vs No cancer)",
+      term == "age_band40-65" ~ "Age 40-65 (vs 21-39)",
+      term == "race3Non-Hispanic Black" ~ "Non-Hispanic Black (vs White)",
+      term == "race3Hispanic" ~ "Hispanic (vs White)",
+      term == "race3Other" ~ "Other race (vs White)",
+      term == "educ3≤ High School" ~ "≤ High School (vs College+)",
+      term == "educ3Some College" ~ "Some College (vs College+)",
+      term == "checkup1y≤ 1 year" ~ "Checkup ≤1 year (vs >1 year)",
+      term == "persdocOne" ~ "One doctor (vs None)",
+      term == "persdocMore than one" ~ ">1 doctor (vs None)",
+      TRUE ~ term
+    ),
+    aPR = round(estimate, 2),
+    `95% CI` = sprintf("(%.2f, %.2f)", conf.low, conf.high),
+    `p-value` = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01 ~ "**",
+      p.value < 0.05 ~ "*",
+      TRUE ~ ""
+    )
+  ) %>%
+  dplyr::select(Variable, aPR, `95% CI`, `p-value`)
+
+cat("\n=== FULLY ADJUSTED MODEL (MODEL 4) ===\n\n")
+print(pr4_full, row.names = FALSE)
+cat("\n* p<0.05, ** p<0.01, *** p<0.001\n")
+```
+
+# 8. Effect Modification Testing
+
+```{r effect-mod}
+# Test survivor × age interaction
+model_interaction <- svyglm(
+  screened ~ survivor * age_band + race3 + educ3 + checkup1y + persdoc,
+  design = svy_complete,
+  family = quasipoisson(link = "log")
+)
+
+interaction_test <- regTermTest(model_interaction, ~survivor:age_band)
+
+cat("\n=== EFFECT MODIFICATION: SURVIVOR × AGE ===\n\n")
+cat("Wald test p-value:", round(interaction_test$p, 4), "\n\n")
+
+if(interaction_test$p < 0.05) {
+  cat("SIGNIFICANT interaction detected - effect differs by age group\n")
+} else {
+  cat("NO significant interaction - effect is consistent across age groups\n")
+  cat("Main effects model (Model 4) is appropriate\n")
+}
+```
+
+# 9. Model Diagnostics
+
+```{r diagnostics}
+# VIF for multicollinearity (using unweighted approximation)
+unweighted_model <- glm(
+  screened ~ survivor + age_band + race3 + educ3 + checkup1y + persdoc,
+  family = quasipoisson(link = "log"),
+  data = model_data
+)
+
+cat("\n=== MULTICOLLINEARITY CHECK (VIF) ===\n\n")
+vif_values <- vif(unweighted_model)
+print(round(vif_values, 2))
+
+cat("\nMaximum VIF:", round(max(vif_values), 2), "\n")
+if(max(vif_values) < 5) {
+  cat("All VIF < 5: No concerning multicollinearity\n")
+} else {
+  cat("Warning: Some VIF >= 5, potential multicollinearity\n")
+}
+
+# Overall model significance
+cat("\n=== OVERALL MODEL FIT ===\n\n")
+overall_test <- regTermTest(model4, 
+  ~survivor + age_band + race3 + educ3 + checkup1y + persdoc)
+cat("Wald test p-value:", format.pval(overall_test$p, eps = 0.001), "\n")
+```
+
+# 10. Data Visualization
+
+## 10.1 Screening Prevalence by Survivorship
+
+```{r plot-prevalence, fig.width=8, fig.height=6}
+plot_data <- data.frame(
+  Group = c("No Cancer History", "Cancer Survivor"),
+  Prevalence = c(
+    round(100 * prev_by_survivor[1, "screened"], 1),
+    round(100 * prev_by_survivor[2, "screened"], 1)
+  ),
+  SE = c(
+    round(100 * prev_by_survivor[1, "se"], 2),
+    round(100 * prev_by_survivor[2, "se"], 2)
+  )
+)
+
+plot_data$ci_lower <- plot_data$Prevalence - 1.96 * plot_data$SE
+plot_data$ci_upper <- plot_data$Prevalence + 1.96 * plot_data$SE
+
+ggplot(plot_data, aes(x = Group, y = Prevalence, fill = Group)) +
+  geom_bar(stat = "identity", width = 0.6) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.2) +
+  geom_text(aes(label = paste0(Prevalence, "%")), vjust = -2.5, size = 5) +
+  scale_fill_manual(values = c("No Cancer History" = "#2E86AB", 
+                               "Cancer Survivor" = "#A23B72")) +
+  labs(
+    title = "Cervical Cancer Screening Prevalence by Survivorship Status",
+    subtitle = "BRFSS 2024, Women Ages 21-65 (Survey-Weighted)",
+    x = "",
+    y = "Screening Prevalence (%)"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "none",
+        plot.title = element_text(face = "bold")) +
+  ylim(0, 100)
+```
+
+## 10.2 Forest Plot of Adjusted PRs
+
+```{r forest-plot, fig.width=10, fig.height=7}
+forest_data <- tidy(model4, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(term != "(Intercept)") %>%
+  mutate(
+    Variable = case_when(
+      term == "survivor" ~ "Cancer Survivor",
+      term == "age_band40-65" ~ "Age 40-65",
+      grepl("race3", term) ~ gsub("race3", "", term),
+      grepl("educ3", term) ~ gsub("educ3", "", term),
+      term == "checkup1y≤ 1 year" ~ "Checkup ≤1 year",
+      grepl("persdoc", term) ~ gsub("persdoc", "Doctor: ", term),
+      TRUE ~ term
+    )
+  )
+
+ggplot(forest_data, aes(x = estimate, y = reorder(Variable, estimate))) +
+  geom_vline(xintercept = 1, linetype = "dashed", color = "gray50") +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high), height = 0.3) +
+  geom_point(size = 3, color = "darkblue") +
+  scale_x_continuous(trans = "log", 
+                     breaks = c(0.6, 0.8, 1.0, 1.2, 1.4, 1.6),
+                     limits = c(0.5, 1.8)) +
+  labs(
+    title = "Adjusted Prevalence Ratios for Cervical Cancer Screening",
+    subtitle = "Model 4: Fully Adjusted (Survey-Weighted Quasipoisson)",
+    x = "Adjusted Prevalence Ratio (95% CI)",
+    y = ""
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank(),
+        plot.title = element_text(face = "bold"))
+```
+
+# 11. Summary of Findings
+
+```{r summary}
+# Extract key results
+pr4_survivor <- tidy(model4, exponentiate = TRUE, conf.int = TRUE) %>%
+  filter(term == "survivor")
+
+cat("================================================================================\n")
+cat("                         SUMMARY OF KEY FINDINGS                                \n")
+cat("================================================================================\n\n")
+
+cat("SAMPLE:\n")
+cat("  Total N:", nrow(analytic_sample), "\n")
+cat("  Cancer survivors:", sum(analytic_sample$survivor == 1, na.rm = TRUE), 
+    "(", round(100 * mean(analytic_sample$survivor == 1, na.rm = TRUE), 1), "%)\n\n")
+
+cat("SCREENING PREVALENCE (Weighted):\n")
+cat("  Overall:", round(100 * coef(overall_prev), 1), "%\n")
+cat("  No cancer history:", round(100 * prev_by_survivor[1, "screened"], 1), "%\n")
+cat("  Cancer survivors:", round(100 * prev_by_survivor[2, "screened"], 1), "%\n\n")
+
+cat("MAIN FINDING (Model 4 - Fully Adjusted):\n")
+cat("  Adjusted PR:", round(pr4_survivor$estimate, 2), "\n")
+cat("  95% CI: (", round(pr4_survivor$conf.low, 2), ",", 
+    round(pr4_survivor$conf.high, 2), ")\n")
+cat("  p-value:", format.pval(pr4_survivor$p.value, eps = 0.001), "\n\n")
+
+cat("EFFECT MODIFICATION:\n")
+cat("  Survivor × Age interaction p =", round(interaction_test$p, 4), "\n")
+cat("  Interpretation: Effect is consistent across age groups\n\n")
+
+cat("MODEL DIAGNOSTICS:\n")
+cat("  Max VIF:", round(max(vif_values), 2), "(no multicollinearity)\n")
+cat("  Overall model p:", format.pval(overall_test$p, eps = 0.001), "\n\n")
+
+cat("================================================================================\n")
+```
+
+# Session Info
+
+```{r session}
+sessionInfo()
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
